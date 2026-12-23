@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"sync"
 	"testing"
@@ -272,7 +273,9 @@ func newBenchmarkDynamicClient(t *testing.T) dynamic.Interface {
 
 func ensureScaleTargetOverlay(t *testing.T) {
 	t.Helper()
-	e2eDir := filepath.Join("..", "..", "config", "e2e")
+	_, thisFile, _, ok := runtime.Caller(0)
+	require.True(t, ok, "resolve caller file path")
+	e2eDir := filepath.Join(filepath.Dir(thisFile), "..", "..", "config", "e2e")
 	applyCmd := fmt.Sprintf("kubectl apply -f %s -f %s",
 		filepath.Join(e2eDir, "scaletarget_crd.yaml"),
 		filepath.Join(e2eDir, "scaletarget_rbac.yaml"))
