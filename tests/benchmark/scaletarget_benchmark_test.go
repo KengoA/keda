@@ -369,14 +369,21 @@ func waitForAllHPAs(ctx context.Context, t *testing.T, kc *kubernetes.Clientset,
 	t.Helper()
 	waitCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	lastCount := 0
+	lastLog := time.Now()
 	err := helper.KedaEventually(waitCtx, func(c context.Context) (bool, error) {
 		list, err := kc.AutoscalingV2().HorizontalPodAutoscalers(benchmarkNamespace).List(c, metav1.ListOptions{})
 		if err != nil {
 			return false, err
 		}
-		return len(list.Items) >= want, nil
+		lastCount = len(list.Items)
+		if lastCount < want && time.Since(lastLog) >= 15*time.Second {
+			t.Logf("waiting for HPAs in %s: %d/%d", benchmarkNamespace, lastCount, want)
+			lastLog = time.Now()
+		}
+		return lastCount >= want, nil
 	}, 500*time.Millisecond)
-	require.NoErrorf(t, err, "timed out waiting for %d HorizontalPodAutoscalers in %s", want, benchmarkNamespace)
+	require.NoErrorf(t, err, "timed out waiting for %d HorizontalPodAutoscalers in %s (got %d/%d)", want, benchmarkNamespace, lastCount, want)
 }
 
 func countTargetWorkloadPods(ctx context.Context, t *testing.T, kc *kubernetes.Clientset) int {
@@ -556,10 +563,16 @@ func waitForZeroScaledObjects(ctx context.Context, t *testing.T, dyn dynamic.Int
 	t.Helper()
 	waitCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	remaining := -1
 	err := helper.KedaEventually(waitCtx, func(c context.Context) (bool, error) {
-		return scaledObjectsCleared(c, dyn)
+		list, err := dyn.Resource(scaledObjectGVR).Namespace(benchmarkNamespace).List(c, metav1.ListOptions{})
+		if err != nil {
+			return false, err
+		}
+		remaining = len(list.Items)
+		return remaining == 0, nil
 	}, 500*time.Millisecond)
-	require.NoErrorf(t, err, "timed out waiting for ScaledObjects to finish finalizer drain in %s", benchmarkNamespace)
+	require.NoErrorf(t, err, "timed out waiting for ScaledObjects to finish finalizer drain in %s (remaining %d)", benchmarkNamespace, remaining)
 }
 
 func scaledObjectNameFor(i int) string {
