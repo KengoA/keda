@@ -1,0 +1,226 @@
+name: ScaleTarget Control-Plane Benchmark
+
+on:
+  push:
+    branches:
+      - "bench/**"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Run mode: single or compare-qps (A/B default QPS=20 vs QPS=200)"
+        required: true
+        type: choice
+        default: compare-qps
+        options:
+          - compare-qps
+          - single
+      scaled_objects:
+        description: "Number of ScaleTarget + ScaledObject pairs"
+        required: true
+        type: number
+        default: 200
+      target_replicas:
+        description: "Target replicas per ScaleTarget during scale-out"
+        required: true
+        type: number
+        default: 5
+      polling_interval:
+        description: "ScaledObject pollingInterval in seconds"
+        required: true
+        type: number
+        default: 30
+      hold_duration:
+        description: "Steady-state active polling window (e.g. 15s, 30s, 1m)"
+        required: true
+        type: string
+        default: "30s"
+      kube_api_qps:
+        description: "Optional keda-operator --kube-api-qps override for single mode"
+        required: false
+        type: string
+        default: ""
+      kube_api_burst:
+        description: "Optional keda-operator --kube-api-burst override for single mode"
+        required: false
+        type: string
+        default: ""
+      build_local_images:
+        description: "Build KEDA images from this branch instead of pulling ghcr.io/kedacore/*:main"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: scaletarget-benchmark-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  benchmark:
+    name: ScaleTarget Benchmark (${{ inputs.scaled_objects || '200' }} SOs, ${{ inputs.mode || 'compare-qps' }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: "go.mod"
+
+      - name: Create single-node kind cluster
+        uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
+        env:
+          # renovate: datasource=docker depName=kindest/node
+          NODE_IMAGE_VERSION: v1.37.0
+        with:
+          node_image: kindest/node:${{ env.NODE_IMAGE_VERSION }}
+          cluster_name: keda-benchmark
+
+      - name: Build and load local KEDA images
+        if: ${{ inputs.build_local_images == true }}
+        shell: bash
+        run: |
+          IMAGE_REGISTRY=local IMAGE_REPO=keda VERSION=bench make docker-build
+          kind load docker-image --name keda-benchmark \
+            local/keda/keda:bench \
+            local/keda/keda-metrics-apiserver:bench \
+            local/keda/keda-admission-webhooks:bench
+
+      - name: Deploy KEDA with e2e overlay
+        shell: bash
+        env:
+          BUILD_LOCAL_IMAGES: ${{ inputs.build_local_images }}
+        run: |
+          kubectl create namespace keda --dry-run=client -o yaml | kubectl apply -f -
+          if [[ "$BUILD_LOCAL_IMAGES" == "true" ]]; then
+            IMAGE_REGISTRY=local IMAGE_REPO=keda VERSION=bench make deploy
+            for deploy in keda-operator keda-metrics-apiserver keda-admission; do
+              kubectl patch deployment "$deploy" -n keda --type=json \
+                -p='[{"op":"replace","path":"/spec/template/spec/containers/0/imagePullPolicy","value":"IfNotPresent"}]'
+            done
+          else
+            make deploy
+          fi
+          kubectl rollout status -n keda deployment/keda-operator --timeout=180s
+          kubectl rollout status -n keda deployment/keda-metrics-apiserver --timeout=180s
+          kubectl rollout status -n keda deployment/keda-admission --timeout=180s
+          kubectl wait --for=condition=Available --timeout=120s apiservice/v1beta1.external.metrics.k8s.io
+
+      - name: Run scaletarget_subresource e2e test
+        shell: bash
+        run: |
+          go test -v -tags=e2e -timeout 10m ./tests/internals/scaletarget_subresource/...
+
+      - name: Execute ScaleTarget benchmark
+        shell: bash
+        env:
+          MODE: ${{ inputs.mode || 'compare-qps' }}
+          SCALED_OBJECTS: ${{ inputs.scaled_objects || '200' }}
+          TARGET_REPLICAS: ${{ inputs.target_replicas || '5' }}
+          POLLING_INTERVAL: ${{ inputs.polling_interval || '30' }}
+          HOLD_DURATION: ${{ inputs.hold_duration || '30s' }}
+          KUBE_API_QPS: ${{ inputs.kube_api_qps || '' }}
+          KUBE_API_BURST: ${{ inputs.kube_api_burst || '' }}
+        run: |
+          mkdir -p /tmp/benchmark-results
+          : > /tmp/benchmark-results/order.txt
+
+          set_operator_qps() {
+            local qps="$1"
+            local burst="$2"
+            if [[ ! "$qps" =~ ^[0-9]+(\.[0-9]+)?$ ]] || [[ ! "$burst" =~ ^[0-9]+$ ]]; then
+              printf 'Invalid QPS (%s) or burst (%s)\n' "$qps" "$burst" >&2
+              exit 1
+            fi
+            local args_json
+            args_json="$(kubectl get deployment keda-operator -n keda -o json | jq -c \
+              --arg qps "--kube-api-qps=$qps" \
+              --arg burst "--kube-api-burst=$burst" \
+              '(.spec.template.spec.containers[0].args // [])
+               | map(select((startswith("--kube-api-qps=") or startswith("--kube-api-burst=")) | not))
+               + [$qps, $burst]')"
+            kubectl patch deployment keda-operator -n keda --type=json \
+              -p="[{\"op\":\"replace\",\"path\":\"/spec/template/spec/containers/0/args\",\"value\":${args_json}}]"
+            kubectl rollout status -n keda deployment/keda-operator --timeout=180s
+          }
+
+          run_pass() {
+            local label="$1"
+            local out_file="/tmp/benchmark-results/${label}.json"
+            printf '\n=== Running benchmark pass: %s ===\n' "$label"
+            BENCHMARK_SCALED_OBJECTS="$SCALED_OBJECTS" \
+            BENCHMARK_TARGET_REPLICAS="$TARGET_REPLICAS" \
+            BENCHMARK_POLLING_INTERVAL="$POLLING_INTERVAL" \
+            BENCHMARK_HOLD_DURATION="$HOLD_DURATION" \
+            BENCHMARK_SCALE_TIMEOUT="15m" \
+            BENCHMARK_OUTPUT_FILE="$out_file" \
+              go test -v -tags=e2e,benchmark -timeout 30m ./tests/benchmark/...
+            printf '%s\n' "$label" >> /tmp/benchmark-results/order.txt
+          }
+
+          if [[ "$MODE" == "compare-qps" ]]; then
+            set_operator_qps "20" "30"
+            run_pass "qps-20-default"
+            set_operator_qps "200" "400"
+            run_pass "qps-200-tuned"
+          else
+            if [[ -n "$KUBE_API_QPS" || -n "$KUBE_API_BURST" ]]; then
+              set_operator_qps "${KUBE_API_QPS:-20}" "${KUBE_API_BURST:-30}"
+            fi
+            run_pass "single"
+          fi
+
+      - name: Dump KEDA diagnostics on failure
+        if: ${{ failure() }}
+        shell: bash
+        run: |
+          kubectl get pods -A -o wide || true
+          kubectl logs -n keda -l app=keda-operator --tail=100 || true
+          kubectl logs -n keda -l app=keda-metrics-apiserver --tail=100 || true
+
+      - name: Write Markdown summary
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          if [[ ! -s /tmp/benchmark-results/order.txt ]]; then
+            exit 0
+          fi
+          {
+            echo "## ScaleTarget Control-Plane Benchmark"
+            echo ""
+            echo "| Pass | SOs | Desired Replicas | Target Pods | Create (pairs/s) | HPA Ready (ms) | Scale-Out p50 (ms) | Scale-Out p99 (ms) | Scale-In p99 (ms) | Delete Drain (ms) | Operator RSS (MiB) | Operator API Calls/s |"
+            echo "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"
+            while IFS= read -r pass_name; do
+              f="/tmp/benchmark-results/${pass_name}.json"
+              [[ -f "$f" ]] || continue
+              jq -r --arg pass "$pass_name" '[
+                $pass,
+                .scaledObjects,
+                .totalDesiredReplicas,
+                .targetPodsScheduled,
+                .createObjectsPerSec,
+                .hpaReadyDurationMs,
+                .scaleOutLatency.p50Ms,
+                .scaleOutLatency.p99Ms,
+                .scaleInLatency.p99Ms,
+                .deleteDrainMs,
+                (.components["keda-operator"].peakRssMiB // 0),
+                (.components["keda-operator"].apiCallsPerSec // 0)
+              ] | "| `\(.[0])` | \(.[1]) | \(.[2]) | **\(.[3])** | \(.[4]) | \(.[5]) | \(.[6]) | \(.[7]) | \(.[8]) | \(.[9]) | \(.[10]) | \(.[11]) |"' "$f"
+            done < /tmp/benchmark-results/order.txt
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload benchmark JSON artifacts
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: scaletarget-benchmark-results
+          path: /tmp/benchmark-results/*.json
+          if-no-files-found: ignore
